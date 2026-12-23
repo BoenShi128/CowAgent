@@ -13,6 +13,8 @@ import {
   X,
 } from 'lucide-react'
 import { t, tf } from '../../i18n'
+import { apiClient } from '../../api/client'
+import type { ModelProfileOptions } from '../../assetsTypes'
 import type { AssetsSync, AssetVersion, SyncEvent } from '../../assetsTypes'
 import { askConfirm } from '../../store/confirmStore'
 import { syncOn, useAssetsStore } from '../../store/assetsStore'
@@ -309,6 +311,7 @@ const SyncCard: React.FC<{
   const { load, syncNow, leave, removeDevice: removeFromSync, openHistory, openInbox } = useAssetsStore.getState()
   const [dialog, setDialog] = useState<'setup' | 'add' | null>(null)
   const [setupBusy, setSetupBusy] = useState(false)
+  const [profileBusy, setProfileBusy] = useState(false)
   const [, setMinute] = useState(0)
 
   useEffect(() => {
@@ -358,6 +361,20 @@ const SyncCard: React.FC<{
     if (!failure) onDevicesChanged()
   }
 
+  const setProfile = async (device: string, models: boolean, credentials: boolean, confirm: boolean) => {
+    setProfileBusy(true)
+    try {
+      if (confirm && !await askConfirm({ titleKey: 'profile_confirm', msgKey: 'profile_risk', okKey: 'profile_keys' })) return
+      const response = await apiClient.assetsSync({ action: 'model_profile', device, models, credentials })
+      if (response.status !== 'success') throw new Error()
+      await load()
+    } catch {
+      notice(t('profile_failed'))
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
   const model = on && sync ? buildSyncModel(sync, selfName, remote) : null
   const error = on && sync ? syncErrorText(sync) : ''
   const sub = !sync || !sync.enabled || !on ? (sync && !sync.enabled ? t('assets_unavailable') : t('sync_desc')) : syncSubText(sync, model!, error)
@@ -404,6 +421,38 @@ const SyncCard: React.FC<{
           </span>
         </div>
       </div>
+
+      {sync?.model_profile && (
+        <section className="mt-4 space-y-3 border-t border-default pt-4">
+          <p className="text-xs text-content-secondary">{t('profile_info')}</p>
+          <p className="text-xs text-warning">{t('profile_risk')}</p>
+          {(sync.mode === 'hub' ? (sync.group?.devices ?? []).map(device => ({
+            id: device.id, name: device.name, options: sync.model_profile?.grants?.[device.id],
+          })) : [{ id: '', name: sync.remote?.name, options: sync.model_profile.receive }]).map(
+            ({ id, name, options }: { id: string; name?: string; options?: ModelProfileOptions }) => (
+              <div key={id} className="space-y-2">
+                {name && <p className="text-sm font-medium">{name}</p>}
+                <div className="flex justify-between gap-3 text-sm">
+                  <span>{t('profile_models')}</span>
+                  <Toggle checked={!!options?.models} disabled={profileBusy}
+                    onChange={value => void setProfile(id, value, !!options?.credentials, false)} />
+                </div>
+                <div className="flex justify-between gap-3 text-sm">
+                  <span>{t('profile_keys')}</span>
+                  <Toggle checked={!!options?.credentials} disabled={profileBusy || !options?.models}
+                    onChange={value => void setProfile(id, true, value, value)} />
+                </div>
+              </div>
+            ),
+          )}
+          {sync.model_profile.receive?.models && <p className="text-xs text-content-secondary">{t(
+            sync.model_profile.result === 'synced' ? 'profile_synced' :
+            sync.model_profile.result === 'credentials_not_shared' ? 'profile_keys_pending' :
+            sync.model_profile.result === 'https_required' ? 'profile_https' :
+            sync.model_profile.result === 'failed' ? 'profile_error' : 'profile_wait',
+          )}</p>}
+        </section>
+      )}
 
       {model && sync && (
         <>

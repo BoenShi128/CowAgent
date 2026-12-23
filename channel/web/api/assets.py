@@ -104,6 +104,9 @@ class AssetsSyncHandler:
                 service.remove_device(str(data.get("device") or ""))
             elif action == "now":
                 service.sync_now()
+            elif action == "model_profile":
+                service.set_model_profile(str(data.get("device") or ""),
+                                          data.get("models") is True, data.get("credentials") is True)
             else:
                 return _error("Unknown action", "invalid")
         except SyncError as e:
@@ -283,6 +286,46 @@ class AssetsGitHandler:
         if pushing and status.startswith("200"):
             logger.info(f"[Assets] Received changes from {device.get('name')}")
             service.kick()
+        return body
+
+
+class AssetsModelProfileHandler:
+    """Read a model profile using a paired, explicitly authorized sync token."""
+
+    def GET(self):
+        import ipaddress
+
+        from agent.assets import model_profile
+        from agent.assets.service import MODE_HUB
+        from channel.web.core._common import _is_password_enabled
+
+        web.header("Cache-Control", "no-store, private")
+        web.header("Vary", "Authorization, X-Cow-Model-Credentials")
+        env = web.ctx.env
+        try:
+            proxy = ipaddress.ip_address(env.get("REMOTE_ADDR", "")).is_loopback
+        except ValueError:
+            proxy = False
+        secure = (env.get("wsgi.url_scheme") == "https"
+                  or (proxy and env.get("HTTP_X_FORWARDED_PROTO") == "https"))
+        device = _sync_device() if secure and env.get("HTTP_AUTHORIZATION", "").startswith("Bearer ") else None
+        service = _service()
+        if not device or service is None or service.mode() != MODE_HUB or not _is_password_enabled():
+            return _deny()
+        grant = (service.settings().get("model_profile_grants") or {}).get(device["id"]) or {}
+        if grant.get("models") is not True:
+            web.ctx.status = "403 Forbidden"
+            return _error("Model profile sharing is disabled for this device", "not_authorized")
+        credentials = grant.get("credentials") is True and env.get("HTTP_X_COW_MODEL_CREDENTIALS") == "1"
+        try:
+            body = json.dumps(model_profile.snapshot(credentials), ensure_ascii=False)
+            if len(body.encode("utf-8")) > model_profile.MAX_BYTES:
+                web.ctx.status = "413 Payload Too Large"
+                return _error("Model profile is too large", "too_large")
+        except (OSError, TypeError, ValueError):
+            web.ctx.status = "500 Internal Server Error"
+            return _error("Could not read the model profile", "error")
+        web.header("Content-Type", "application/json; charset=utf-8")
         return body
 
 

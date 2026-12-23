@@ -3,7 +3,7 @@ title: Device Sync
 description: "Sync data assets such as memory, knowledge, skills and agent settings across CowAgent devices, through one main device or a private Git repository."
 ---
 
-Device sync lets several CowAgent installs (computers, servers, phones and so on) share the same memory, knowledge, skills and agent settings. What is synced matches what [Version History](/memory/history) records; conversations, tasks, model settings and credentials are not synced.
+Device sync lets several CowAgent installs (computers, servers, phones and so on) share the same memory, knowledge, skills and agent settings. What is synced matches what [Version History](/memory/history) records; conversations and tasks are not synced. Model settings and model API keys can be enabled separately in main-device mode.
 
 <Frame>
   <img src="https://cdn.jsdelivr.net/gh/zhayujie/cowagent-assets@main/screenshots/en/sync-devices.png" alt="Data sync" width="800" />
@@ -28,6 +28,14 @@ A device that joins only gets sync access and cannot open the main device's cons
 ### Git repository
 
 Enter the HTTPS address of a private repository and an access token with read and write access. The token is stored only on this device. Other devices join by entering the same repository.
+
+## Model configuration and API keys
+
+In main-device mode, select the paired device on the main device's **Data sync** card and enable **Sync model configuration**. Turn on the same option on the receiving device. The main device needs a console password, and the receiving device must use an HTTPS address with a trusted certificate. If TLS terminates at a trusted reverse proxy on loopback, configure it to overwrite `X-Forwarded-Proto` with the incoming scheme.
+
+Enable **Sync model API keys** on both ends only for devices you trust. This can copy configured provider API keys to the receiving device, where they are stored as ordinary local CowAgent settings and may incur provider charges. Keys are sent over HTTPS and kept out of Git sync and version history. Sign-in credentials, OAuth sessions, and environment-only keys are excluded. Insecure provider URLs are excluded. A synced URL change cannot retarget an existing local key. Disabling key sync or removing a device prevents later transfers. Rotate provider keys if a recipient is lost or compromised.
+
+The main device publishes model selections, provider endpoints, catalog overrides and supported settings one way. Receiving devices retain local-only providers. Sync does not delete previously imported settings or revoke keys at the provider.
 
 ## Syncing and conflicts
 

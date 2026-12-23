@@ -44,7 +44,14 @@ export interface SyncAuthor {
   dream_at: number
 }
 
+export type ModelProfileOptions = { models?: boolean; credentials?: boolean }
+
 export interface AssetsSync {
+  model_profile?: {
+    receive?: ModelProfileOptions
+    grants?: Record<string, ModelProfileOptions>
+    result?: string
+  }
   enabled: boolean
   mode?: SyncMode
   self?: { id: string; name: string; platform: string }
@@ -111,6 +118,7 @@ export interface AssetsResult {
 }
 
 export type SyncAction =
+  | { action: 'model_profile'; device: string; models: boolean; credentials: boolean }
   | { action: 'host' }
   | { action: 'join'; link: string; code?: string }
   | { action: 'git'; url: string; token: string; username?: string }

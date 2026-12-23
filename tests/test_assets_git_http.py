@@ -132,6 +132,10 @@ def test_the_main_device_turns_one_away(tmp_path, server, monkeypatch):
     monkeypatch.setattr(devices, "remove", lambda device_id: removed.append(device_id) or True)
     service._round_lock = threading.Lock()
     service.status = lambda: {}
+    settings = {"model_profile_grants": {"d_abc": {"models": True, "credentials": True}}}
+    service.settings = lambda: settings
+    saved = []
+    service._save_settings = saved.append
     a = _repo(tmp_path, "laptop")
     _write(a.root, "MEMORY.md", "- likes tea\n")
     sync_round(a, Remote(url, "cow", TOKEN))
@@ -139,6 +143,7 @@ def test_the_main_device_turns_one_away(tmp_path, server, monkeypatch):
 
     AssetService.remove_device(service, "d_abc")
     assert removed == ["d_abc"]
+    assert saved == [{"model_profile_grants": {}}]
     assert "d_abc" not in service.activity.view()["devices"]
     with pytest.raises(SyncError) as e:
         AssetService.remove_device(service, "d_console")

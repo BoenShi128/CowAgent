@@ -11,9 +11,10 @@ import {
   faXmark,
 } from '@fortawesome/free-solid-svg-icons';
 import React, {useEffect, useState} from 'react';
-import {ActivityIndicator, Pressable, type StyleProp, Text, View, type ViewStyle} from 'react-native';
+import {ActivityIndicator, Alert, Pressable, type StyleProp, Text, View, type ViewStyle} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
 import {tr, trf} from '../i18n';
+import {assetsSync} from '../api/cowApi';
 import type {AssetsSync, AssetVersion, SyncEvent} from '../protocol/assets';
 import {useAssetsStore} from '../store/assetsStore';
 import {radius} from '../theme/palette';
@@ -341,6 +342,7 @@ export function SyncCard({
   const [confirm, setConfirm] = useState(false);
   const [removing, setRemoving] = useState<SyncNode | null>(null);
   const [setupBusy, setSetupBusy] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
   const [, setMinute] = useState(0);
 
   useEffect(() => {
@@ -360,6 +362,18 @@ export function SyncCard({
   const status = live ? syncWhenText(sync, error) : '';
 
   const onSwitch = (next: boolean) => (next ? setSheet('setup') : setConfirm(true));
+
+  const setProfile = async (device: string, models: boolean, credentials: boolean) => {
+    setProfileBusy(true);
+    try {
+      const response = await assetsSync({action: 'model_profile', device, models, credentials});
+      useAssetsStore.getState().applySync(response.sync);
+    } catch {
+      notice(tr('profile_failed'));
+    } finally {
+      setProfileBusy(false);
+    }
+  };
 
   const runLeave = async () => {
     let failure = '';
@@ -434,6 +448,46 @@ export function SyncCard({
           label={tr('sync_title')}
         />
       </View>
+
+      {sync?.model_profile && (
+        <View style={styles.body}>
+          <Text style={styles.status}>{tr('profile_info')}</Text>
+          <Text style={[styles.status, styles.warn]}>{tr('profile_risk')}</Text>
+          {(sync.mode === 'hub' ? (sync.group?.devices ?? []).map(device => ({
+            id: device.id, name: device.name, options: sync.model_profile?.grants?.[device.id],
+          })) : [{id: '', name: sync.remote?.name, options: sync.model_profile.receive}]).map(({id, name, options}) => (
+            <View key={id}>
+              {!!name && <Text style={styles.title}>{name}</Text>}
+              <View style={styles.head}>
+                <Text style={styles.headText}>{tr('profile_models')}</Text>
+                <Toggle label={tr('profile_models')} value={!!options?.models} disabled={profileBusy}
+                  onValueChange={value => void setProfile(id, value, !!options?.credentials)} />
+              </View>
+              <View style={styles.head}>
+                <Text style={styles.headText}>{tr('profile_keys')}</Text>
+                <Toggle label={tr('profile_keys')} value={!!options?.credentials}
+                  disabled={profileBusy || !options?.models}
+                  onValueChange={value => {
+                    if (!value) {
+                      void setProfile(id, true, false);
+                      return;
+                    }
+                    Alert.alert(tr('profile_confirm'), tr('profile_risk'), [
+                      {text: tr('common_cancel'), style: 'cancel'},
+                      {text: tr('profile_keys'), onPress: () => void setProfile(id, true, true)},
+                    ]);
+                  }} />
+              </View>
+            </View>
+          ))}
+          {sync.model_profile.receive?.models && <Text style={styles.status}>{tr(
+            sync.model_profile.result === 'synced' ? 'profile_synced' :
+            sync.model_profile.result === 'credentials_not_shared' ? 'profile_keys_pending' :
+            sync.model_profile.result === 'https_required' ? 'profile_https' :
+            sync.model_profile.result === 'failed' ? 'profile_error' : 'profile_wait',
+          )}</Text>}
+        </View>
+      )}
 
       {model && sync && (
         <View style={styles.body}>

@@ -265,6 +265,15 @@ class AssetService:
             self.state.update(last_sync_at=int(time.time()), error="", reason="")
             synced = True
             self._retrying = False
+            if data.get("mode") == MODE_KERNEL:
+                from agent.assets import model_profile
+
+                profile = data.get("model_profile") or {}
+                if profile.get("models"):
+                    self.state["model_profile_result"] = model_profile.pull(
+                        data.get("url") or "", self._credential().get("password") or "",
+                        profile.get("credentials") is True,
+                    )
             if result.rebuild:
                 self._rebuild(result.rebuild)
             if joining:
@@ -309,10 +318,12 @@ class AssetService:
             return
         if body.get("status") == "success" and isinstance(body.get("group"), dict):
             self.state["group"] = body["group"]
-            data = self.settings()
-            if data.get("mode") == MODE_KERNEL and data.get("group") != body["group"]:
-                data["group"] = body["group"]
-                self._save_settings(data)
+            with self._round_lock:
+                current = self.settings()
+                if (current.get("mode") == MODE_KERNEL and current.get("url") == data.get("url")
+                        and current.get("group") != body["group"]):
+                    current["group"] = body["group"]
+                    self._save_settings(current)
 
     def note_transfer(self, device: dict, direction: str, before: Optional[bytes] = None) -> None:
         """A device syncing here sent changes ("up") or took them ("down")."""
@@ -396,6 +407,30 @@ class AssetService:
 
     # ------------------------------------------------------------ status
 
+    def set_model_profile(self, device_id: str, models: bool, credentials: bool) -> None:
+        from agent.assets.sync import SyncError
+        from channel.web.core._common import _is_password_enabled
+
+        with self._round_lock:
+            mode = self.mode()
+            data = self.settings()
+            options = {"models": models, "credentials": models and credentials}
+            if mode == MODE_KERNEL and not device_id:
+                data["model_profile"] = options
+                self.state.pop("model_profile_result", None)
+            elif mode == MODE_HUB and any(d["id"] == device_id for d in hub_devices()):
+                if models and not _is_password_enabled():
+                    raise SyncError("Set a console access password before sharing models", "password_required")
+                grants = data.setdefault("model_profile_grants", {})
+                if models:
+                    grants[device_id] = options
+                else:
+                    grants.pop(device_id, None)
+            else:
+                raise SyncError("Select a paired sync device", "invalid")
+            self._save_settings(data)
+        self.kick()
+
     def status(self) -> dict:
         data = self.settings()
         mode = self.mode()
@@ -425,8 +460,13 @@ class AssetService:
                              "id": data.get("remote_id") or ""}
         if mode == MODE_HUB:
             out["group"] = self.group()
+            out["model_profile"] = {"grants": data.get("model_profile_grants") or {}}
         elif mode == MODE_KERNEL:
             out["group"] = self.state["group"]
+            out["model_profile"] = {
+                "receive": data.get("model_profile") or {},
+                "result": self.state.get("model_profile_result") or "",
+            }
         elif mode == MODE_GIT:
             out["authors"] = self.repo.authors()
         return out
@@ -554,6 +594,9 @@ class AssetService:
         with self._round_lock:
             devices.remove(device_id)
             self.activity.forget(device_id)
+            data = self.settings()
+            if (data.get("model_profile_grants") or {}).pop(device_id, None) is not None:
+                self._save_settings(data)
         logger.info(f"[Assets] Removed {device.get('name') or device_id} from sync")
         return self.status()
 
@@ -568,6 +611,9 @@ class AssetService:
                 devices.remove_where(lambda d: d.get("scope") == "sync")
                 shutil.rmtree(self.hub_path, ignore_errors=True)
                 self.activity.clear()
+                data = self.settings()
+                if data.pop("model_profile_grants", None) is not None:
+                    self._save_settings(data)
             self.state.update(error="", reason="", last_sync_at=0)
             logger.info("[Assets] Stopped hosting sync; history stays on this device")
             return self.status()
@@ -581,8 +627,10 @@ class AssetService:
                               auth=(cred.get("username") or "cow", cred.get("password") or ""), timeout=10)
             except Exception:
                 pass
-        self._save_settings(None)
-        self._save_credential(None)
+        with self._round_lock:
+            self._save_settings(None)
+            self._save_credential(None)
+            self.state.pop("model_profile_result", None)
         self.state.update(error="", reason="", last_sync_at=0, group=None)
         logger.info("[Assets] Stopped syncing; history stays on this device")
         return self.status()

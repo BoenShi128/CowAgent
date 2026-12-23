@@ -95,6 +95,54 @@ function _syncInstancesChanged() {
 // The card
 // ---------------------------------------------------------------------------
 
+function _modelProfileHtml(sync) {
+    const profile = sync.model_profile;
+    if (!profile) return '';
+    const rows = sync.mode === 'hub'
+        ? ((sync.group || {}).devices || []).map(device => [device.id, device.name, (profile.grants || {})[device.id]])
+        : [['', (sync.remote || {}).name, profile.receive]];
+    const controls = rows.map(([id, name, options = {}]) => {
+        const escaped = escapeHtml(id);
+        return `<div class="space-y-2" data-peer="${escaped}">
+            ${name ? `<p class="font-medium">${escapeHtml(name)}</p>` : ''}
+            <label class="flex justify-between gap-3">${escapeHtml(t('profile_models'))}
+                <input type="checkbox" ${options.models ? 'checked' : ''} onchange="setModelProfile(this, 'models')"></label>
+            <label class="flex justify-between gap-3">${escapeHtml(t('profile_keys'))}
+                <input type="checkbox" ${options.credentials ? 'checked' : ''} ${options.models ? '' : 'disabled'}
+                    onchange="setModelProfile(this, 'credentials')"></label>
+        </div>`;
+    }).join('');
+    const result = { synced: 'profile_synced', credentials_not_shared: 'profile_keys_pending', https_required: 'profile_https', failed: 'profile_error' }[profile.result];
+    return `<section class="mt-4 space-y-3 text-sm">
+        <p>${escapeHtml(t('profile_info'))}</p>
+        <p class="text-amber-600">${escapeHtml(t('profile_risk'))}</p>
+        ${controls}
+        ${profile.receive?.models ? `<p>${escapeHtml(t(result || 'profile_wait'))}</p>` : ''}
+    </section>`;
+}
+
+async function setModelProfile(input, field) {
+    const device = input.closest('[data-peer]').dataset.peer;
+    const next = input.checked;
+    input.checked = !next;
+    const profile = assetsSync.model_profile;
+    const options = (device ? (profile.grants || {})[device] : profile.receive) || {};
+    if (field === 'credentials' && next && !window.confirm(t('profile_risk'))) return;
+    input.disabled = true;
+    try {
+        const data = await _assetsPost('/api/assets/sync', {
+            action: 'model_profile', device, models: !!options.models, credentials: !!options.credentials,
+            [field]: next,
+        });
+        if (data.status !== 'success') throw new Error(data.reason);
+        _syncApply(data);
+    } catch {
+        window.alert(t('profile_failed'));
+    } finally {
+        input.disabled = false;
+    }
+}
+
 function renderSyncCard() {
     const sw = document.getElementById('sync-switch');
     const sub = document.getElementById('sync-sub');
@@ -137,7 +185,7 @@ function renderSyncCard() {
             <div id="sync-topo" class="sync-topo"></div>
             <div class="sync-feed">${_syncFeedHtml(syncModel)}</div>
         </div>
-        ${conflicts}`;
+        ${conflicts}${_modelProfileHtml(sync)}`;
     _drawSyncTopo();
 }
 
