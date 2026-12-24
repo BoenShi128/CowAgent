@@ -11,17 +11,20 @@ import {
   faXmark,
 } from '@fortawesome/free-solid-svg-icons';
 import React, {useEffect, useState} from 'react';
-import {ActivityIndicator, Alert, Pressable, type StyleProp, Text, View, type ViewStyle} from 'react-native';
+import {ActivityIndicator, Pressable, type StyleProp, Text, View, type ViewStyle} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
 import {tr, trf} from '../i18n';
 import {assetsSync} from '../api/cowApi';
-import type {AssetsSync, AssetVersion, SyncEvent} from '../protocol/assets';
+import {LOCAL_SERVER_ID} from '../kernel/localKernel';
+import {useServerStore} from '../store/serverStore';
+import type {AssetsSync, AssetVersion, ModelProfileOperation, ModelProfileRequest, SyncEvent} from '../protocol/assets';
 import {useAssetsStore} from '../store/assetsStore';
 import {radius} from '../theme/palette';
 import {makeStyles, useTheme} from '../theme/theme';
 import {
   assetsAgo,
   buildSyncModel,
+  failureReason,
   fileName,
   syncErrorText,
   syncFailureText,
@@ -34,9 +37,16 @@ import {
 } from '../utils/assets';
 import {KindIcon, platformIcon} from './AssetParts';
 import {Icon} from './Icon';
-import {ConfirmSheet, SettingCard, TileButtons, Toggle} from './settings';
+import {ActionButton, ConfirmSheet, SettingCard, TileButtons, Toggle} from './settings';
 import {SHEET_DISMISS_MS} from './Sheet';
 import {SyncAddSheet, SyncSetupSheet} from './SyncSheets';
+
+const PROFILE_CONFIRMATIONS = {
+  request: {title: 'profile_request_title', message: 'profile_request_body', label: 'profile_request_submit'},
+  cancel: {title: 'profile_cancel_title', message: 'profile_cancel_body', label: 'profile_cancel_submit'},
+  disable: {title: 'profile_disable_title', message: 'profile_disable_body', label: 'profile_disable_submit'},
+  revoke: {title: 'profile_revoke_title', message: 'profile_revoke_body', label: 'profile_revoke'},
+} as const;
 
 const REFRESH_MS = 30_000;
 /** A phone's row holds this many devices before the rest fold into "+N". */
@@ -342,7 +352,21 @@ export function SyncCard({
   const [confirm, setConfirm] = useState(false);
   const [removing, setRemoving] = useState<SyncNode | null>(null);
   const [setupBusy, setSetupBusy] = useState(false);
+  const server = useServerStore(s => s.activeId);
   const [profileBusy, setProfileBusy] = useState(false);
+  const [profileIntent, setProfileIntent] = useState(false);
+  const [profileConfirm, setProfileConfirm] = useState<{
+    operation: keyof typeof PROFILE_CONFIRMATIONS;
+    request?: ModelProfileRequest;
+  } | null>(null);
+  const profile = sync?.model_profile;
+  const profileActive = ['preparing', 'pending', 'approved', 'clearing'].includes(profile?.state ?? '');
+  const profileProcessing = profile?.state === 'preparing' || profile?.state === 'clearing';
+  const profileDetails = profileConfirm && PROFILE_CONFIRMATIONS[profileConfirm.operation];
+  useEffect(() => {
+    setProfileIntent(false);
+    setProfileConfirm(null);
+  }, [server]);
   const [, setMinute] = useState(0);
 
   useEffect(() => {
@@ -363,16 +387,59 @@ export function SyncCard({
 
   const onSwitch = (next: boolean) => (next ? setSheet('setup') : setConfirm(true));
 
-  const setProfile = async (device: string, models: boolean, credentials: boolean) => {
+  const setProfile = async (operation: ModelProfileOperation, request?: ModelProfileRequest) => {
+    if (useServerStore.getState().activeId !== server) return;
     setProfileBusy(true);
     try {
-      const response = await assetsSync({action: 'model_profile', device, models, credentials});
+      const response = await assetsSync({
+        action: 'model_profile', operation, device: request?.device, request_id: request?.request_id,
+      });
+      if (useServerStore.getState().activeId !== server) return;
       useAssetsStore.getState().applySync(response.sync);
-    } catch {
-      notice(tr('profile_failed'));
+      setProfileIntent(false);
+    } catch (e) {
+      if (useServerStore.getState().activeId !== server) return;
+      const reason = failureReason(e);
+      const message = reason === 'https_required' ? 'profile_https'
+        : reason === 'disabled' ? 'profile_disabled'
+        : reason === 'password_required' ? 'profile_password' : 'profile_failed';
+      setTimeout(() => notice(tr(message)), SHEET_DISMISS_MS);
     } finally {
       setProfileBusy(false);
     }
+  };
+
+  const profileStatus = profileProcessing ? 'processing'
+    : profile?.result === 'synced' ? 'synced'
+    : profile?.result === 'https_required' ? 'https'
+    : profile?.result === 'failed' ? 'failed'
+    : profile?.result === 'disabled' ? 'disabled'
+    : profile?.state === 'approved' ? 'starting'
+    : profile?.state === 'pending' ? 'wait'
+    : profile?.state === 'rejected' ? 'rejected'
+    : profile?.state === 'revoked' ? 'revoked'
+    : profile?.state === 'cancelled' ? 'cancelled' : 'off';
+  const profileRows = (state: ModelProfileRequest['state']) => {
+    const requests = (profile?.requests ?? []).filter(request => request.state === state);
+    return !!requests.length && (
+      <View style={styles.profileSection}>
+        <Text style={styles.title}>{tr(state === 'pending' ? 'profile_pending' : 'profile_authorized')}</Text>
+        {requests.map(request => (
+          <View key={request.request_id} style={styles.profileSection}>
+            <Text style={styles.title}>{request.name}</Text>
+            <View style={styles.profileActions}>
+              {state === 'pending' ? <>
+                <ActionButton disabled={profileBusy} label={tr('profile_reject')} onPress={() => void setProfile('reject', request)} />
+                <ActionButton disabled={profileBusy} tone="primary" label={tr('profile_approve')} onPress={() => void setProfile('approve', request)} />
+              </> : (
+                <ActionButton disabled={profileBusy} tone="danger" label={tr('profile_revoke')}
+                  onPress={() => setProfileConfirm({operation: 'revoke', request})} />
+              )}
+            </View>
+          </View>
+        ))}
+      </View>
+    );
   };
 
   const runLeave = async () => {
@@ -449,43 +516,39 @@ export function SyncCard({
         />
       </View>
 
-      {sync?.model_profile && (
-        <View style={styles.body}>
+      {typeof profile?.enabled === 'boolean' && sync?.mode === 'hub' && (
+        <View style={[styles.body, styles.profileSection]}>
+          <View style={styles.profileHeader}>
+            <Text style={[styles.title, styles.headText]}>{tr('profile_title')}</Text>
+            <Toggle label={tr('profile_title')} value={profile.enabled} disabled={profileBusy}
+              onValueChange={value => value ? void setProfile('enable') : setProfileConfirm({operation: 'disable'})} />
+          </View>
           <Text style={styles.status}>{tr('profile_info')}</Text>
           <Text style={[styles.status, styles.warn]}>{tr('profile_risk')}</Text>
-          {(sync.mode === 'hub' ? (sync.group?.devices ?? []).map(device => ({
-            id: device.id, name: device.name, options: sync.model_profile?.grants?.[device.id],
-          })) : [{id: '', name: sync.remote?.name, options: sync.model_profile.receive}]).map(({id, name, options}) => (
-            <View key={id}>
-              {!!name && <Text style={styles.title}>{name}</Text>}
-              <View style={styles.head}>
-                <Text style={styles.headText}>{tr('profile_models')}</Text>
-                <Toggle label={tr('profile_models')} value={!!options?.models} disabled={profileBusy}
-                  onValueChange={value => void setProfile(id, value, !!options?.credentials)} />
-              </View>
-              <View style={styles.head}>
-                <Text style={styles.headText}>{tr('profile_keys')}</Text>
-                <Toggle label={tr('profile_keys')} value={!!options?.credentials}
-                  disabled={profileBusy || !options?.models}
-                  onValueChange={value => {
-                    if (!value) {
-                      void setProfile(id, true, false);
-                      return;
-                    }
-                    Alert.alert(tr('profile_confirm'), tr('profile_risk'), [
-                      {text: tr('common_cancel'), style: 'cancel'},
-                      {text: tr('profile_keys'), onPress: () => void setProfile(id, true, true)},
-                    ]);
-                  }} />
-              </View>
-            </View>
-          ))}
-          {sync.model_profile.receive?.models && <Text style={styles.status}>{tr(
-            sync.model_profile.result === 'synced' ? 'profile_synced' :
-            sync.model_profile.result === 'credentials_not_shared' ? 'profile_keys_pending' :
-            sync.model_profile.result === 'https_required' ? 'profile_https' :
-            sync.model_profile.result === 'failed' ? 'profile_error' : 'profile_wait',
-          )}</Text>}
+          {profile.enabled && ((profile.requests?.length ?? 0) > 0 ? <>
+            {profileRows('pending')}
+            {profileRows('approved')}
+          </> : <Text style={styles.status}>{tr('profile_empty')}</Text>)}
+        </View>
+      )}
+
+      {profile?.state && sync?.mode === 'kernel' && server === LOCAL_SERVER_ID && (
+        <View style={[styles.body, styles.profileSection]}>
+          <View style={styles.profileHeader}>
+            <Text style={[styles.title, styles.headText]}>{tr('profile_child')}</Text>
+            <Toggle label={tr('profile_child')} value={profileActive || profileIntent}
+              disabled={profileBusy || profileProcessing}
+              onValueChange={value => {
+                if (!value && profileActive) setProfileConfirm({operation: 'cancel'});
+                else setProfileIntent(value);
+              }} />
+          </View>
+          <Text style={styles.status}>{sync.remote?.name} · {tr(`profile_${profileStatus}`)}</Text>
+          <Text style={[styles.status, styles.warn]}>{tr('profile_risk')}</Text>
+          {profileIntent && !profileActive && (
+            <ActionButton label={tr('profile_request')} tone="primary" disabled={profileBusy}
+              onPress={() => setProfileConfirm({operation: 'request'})} />
+          )}
         </View>
       )}
 
@@ -526,9 +589,21 @@ export function SyncCard({
         onClose={() => setSheet(null)}
       />
       <ConfirmSheet
+        visible={!!profileConfirm}
+        title={profileDetails ? tr(profileDetails.title) : ''}
+        message={profileDetails ? trf(profileDetails.message, {name: profileConfirm?.request?.name || ''}) : ''}
+        confirmLabel={profileDetails ? tr(profileDetails.label) : ''}
+        danger={profileConfirm?.operation !== 'request'}
+        onConfirm={() => {
+          if (profileConfirm) void setProfile(profileConfirm.operation, profileConfirm.request);
+          setProfileConfirm(null);
+        }}
+        onClose={() => setProfileConfirm(null)}
+      />
+      <ConfirmSheet
         visible={confirm}
         title={tr('assets_leave')}
-        message={tr(sync?.mode === 'hub' ? 'sync_leave_hub_confirm' : 'assets_leave_confirm')}
+        message={tr(sync?.mode === 'hub' ? 'sync_leave_hub_confirm' : profileActive ? 'profile_leave_body' : 'assets_leave_confirm')}
         confirmLabel={tr('assets_leave')}
         danger
         onConfirm={runLeave}
@@ -548,6 +623,9 @@ export function SyncCard({
 }
 
 const useStyles = makeStyles(t => ({
+  profileSection: {gap: 8},
+  profileHeader: {flexDirection: 'row', alignItems: 'center', gap: 12},
+  profileActions: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
   head: {flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 14, minHeight: 54, paddingVertical: 10},
   headText: {flex: 1, minWidth: 0},
   title: {fontSize: 16, color: t.t1, letterSpacing: -0.2},

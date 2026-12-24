@@ -6,6 +6,7 @@ import os
 from urllib.parse import urlsplit
 
 PATH = "/api/assets/model-profile"
+PROTOCOL = 2
 MAX_BYTES = 512 * 1024
 TEXT_FIELDS = (
     "model", "bot_type", "open_ai_api_type", "reasoning_effort",
@@ -117,79 +118,102 @@ def _matching_key(keys, provider, endpoint):
     return ""
 
 
-def apply(payload, accept_credentials):
-    from channel.web.api.config import _settings_save_lock
-    from channel.web.core._common import _read_config_file_for_write, _write_config_file_for_write
-    from config import CONFIG_TO_ENV, conf, get_data_root, sync_image_generation_custom_provider_env
-    from models import model_catalog
+def _config_fields():
+    fields = set(TEXT_FIELDS + BOOL_FIELDS + (
+        "temperature", "reasoning_effort_by_model", "chat_fallback", "custom_providers",
+    ))
+    for key, base, _ in _providers().values():
+        fields.add(key)
+        if base:
+            fields.add(base)
+    return fields
 
-    if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("models"), dict):
+
+def apply(payload):
+    """Replace the managed profile, including keys and models removed on the hub."""
+    if (not isinstance(payload, dict) or payload.get("version") != 1
+            or payload.get("credentials_shared") is not True
+            or any(not isinstance(payload.get(key), dict) for key in ("models", "keys", "catalog", "hidden"))):
         raise ValueError("Unsupported model profile")
     updates = _models(payload["models"])
-    keys = payload.get("keys") if accept_credentials else None
-    keys = keys if isinstance(keys, dict) else {}
+    keys = payload["keys"]
+    for provider, (field, base, default) in _providers().items():
+        endpoint = (updates.get(base) or default) if base else default
+        key = _matching_key(keys, provider, endpoint)
+        if key and https_endpoint(endpoint):
+            updates[field] = key
+    for row in updates.get("custom_providers", []):
+        key = _matching_key(keys, "custom:" + row["id"], row["api_base"])
+        if key:
+            row["api_key"] = key
+    _replace(updates, payload["catalog"], payload["hidden"])
+
+
+def clear():
+    """Remove model settings and provider keys, leaving unrelated configuration intact."""
+    _replace({}, {}, {})
+
+
+def _replace(updates, catalog, hidden):
+    from channel.web.api.config import _settings_save_lock
+    from channel.web.api.models import ModelsHandler
+    from channel.web.core._common import _read_config_file_for_write, _write_config_file_for_write
+    from config import CONFIG_TO_ENV, available_setting, conf, get_data_root, sync_image_generation_custom_provider_env
+    from models import model_catalog
+
+    fields = _config_fields()
     with _settings_save_lock:
         live = conf()
         saved = _read_config_file_for_write()
-        for provider, (field, base, default) in _providers().items():
-            env_base = os.environ.get(CONFIG_TO_ENV.get(base, "")) if base else ""
-            old_endpoint = (live.get(base) or env_base or default) if base else default
-            endpoint = (updates.get(base, old_endpoint) or env_base or default) if base else default
-            key = _matching_key(keys, provider, endpoint)
-            if old_endpoint != endpoint and (live.get(field) or os.environ.get(CONFIG_TO_ENV.get(field, ""))):
-                # A local key must never follow a synced endpoint change.
-                updates.pop(base, None)
-                continue
-            if key and https_endpoint(endpoint):
-                updates[field] = key
-        if "custom_providers" in updates:
-            local = {p["id"]: p for p in (live.get("custom_providers") or []) if isinstance(p, dict) and _text(p.get("id"))}
-            for row in updates["custom_providers"]:
-                previous = local.get(row["id"], {})
-                if previous.get("api_key") and previous.get("api_base") != row["api_base"]:
-                    continue
-                key = _matching_key(keys, "custom:" + row["id"], row["api_base"]) or previous.get("api_key")
-                local[row["id"]] = dict(row, api_key=key) if key else row
-            updates["custom_providers"] = list(local.values())
-        changed = {k: v for k, v in updates.items() if live.get(k) != v or saved.get(k) != v}
+        replacement = {k: v for k, v in saved.items() if k not in fields}
+        replacement.update(updates)
+        if replacement != saved:
+            _write_config_file_for_write(os.path.join(get_data_root(), "config.json"), replacement)
+        effective = {k: available_setting[k] for k in fields if k in available_setting}
+        effective.update(updates)
+        changed = effective != {k: live[k] for k in fields if k in live}
+        for field in fields:
+            os.environ.pop(CONFIG_TO_ENV.get(field, field.upper()), None)
+            if field not in effective:
+                live.pop(field, None)
         if changed:
-            saved.update(changed)
-            _write_config_file_for_write(os.path.join(get_data_root(), "config.json"), saved)
-            for key, value in changed.items():
-                live[key] = value
-            if "custom_providers" in changed:
-                sync_image_generation_custom_provider_env(live, overwrite=True)
-            from channel.web.api.models import ModelsHandler
-
+            live.update(effective)
+            sync_image_generation_custom_provider_env(live, overwrite=True)
             ModelsHandler._reset_bridge()
-        catalog, hidden = payload.get("catalog"), payload.get("hidden")
-        if isinstance(catalog, dict) and isinstance(hidden, dict):
-            for provider in catalog.keys() | hidden.keys():
-                entries, removals = catalog.get(provider, []), hidden.get(provider, [])
-                if _text(provider) and isinstance(entries, list) and isinstance(removals, list):
-                    if entries != model_catalog.get_catalog(provider) or removals != model_catalog.get_hidden(provider):
-                        model_catalog.save_catalog(provider, entries, removals)
+        previous_catalog = model_catalog.get_catalog_map()
+        previous_hidden = model_catalog.get_hidden_map()
+        for provider in catalog.keys() | hidden.keys() | previous_catalog.keys() | previous_hidden.keys():
+            entries, removals = catalog.get(provider, []), hidden.get(provider, [])
+            if _text(provider) and isinstance(entries, list) and isinstance(removals, list):
+                if entries != previous_catalog.get(provider, []) or removals != previous_hidden.get(provider, []):
+                    model_catalog.save_catalog(provider, entries, removals)
 
 
-def pull(url, token, credentials):
+def exchange(url, token, *, action="", request_id=""):
+    """Use the paired HTTPS endpoint without redirects or unbounded bodies."""
     import requests
 
     if not https_endpoint(url) or not token:
-        return "https_required"
+        return "https_required", None
+    method = "POST" if action else "GET"
+    kwargs = ({"json": {"action": action, "request_id": request_id}} if action
+              else {"params": {"request_id": request_id}})
     try:
-        with requests.get(url.rstrip("/") + PATH, headers={
+        with requests.request(method, url.rstrip("/") + PATH, headers={
             "Authorization": "Bearer " + token,
-            "X-Cow-Model-Credentials": "1" if credentials else "0",
-        }, allow_redirects=False, stream=True, timeout=10) as response:
-            if response.status_code != 200:
-                return "not_authorized" if response.status_code in (401, 403, 404) else "failed"
+        }, allow_redirects=False, stream=True, timeout=10, **kwargs) as response:
+            if response.status_code not in (200, 403):
+                return "failed", None
             chunks = bytearray()
             for chunk in response.iter_content(16384):
                 chunks.extend(chunk)
                 if len(chunks) > MAX_BYTES:
-                    return "failed"
-        payload = json.loads(chunks)
-        apply(payload, credentials)
-        return "credentials_not_shared" if credentials and not payload.get("credentials_shared") else "synced"
+                    return "failed", None
+        body = json.loads(chunks)
+        if not isinstance(body, dict) or body.get("protocol") != PROTOCOL:
+            return "failed", None
+        if body.get("request_id", "") != request_id:
+            return "failed", None
+        return body.get("state", "failed"), body.get("profile")
     except (requests.RequestException, OSError, ValueError, TypeError):
-        return "failed"
+        return "failed", None

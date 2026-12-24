@@ -95,51 +95,75 @@ function _syncInstancesChanged() {
 // The card
 // ---------------------------------------------------------------------------
 
+let modelProfileBusy = false;
+
 function _modelProfileHtml(sync) {
     const profile = sync.model_profile;
-    if (!profile) return '';
-    const rows = sync.mode === 'hub'
-        ? ((sync.group || {}).devices || []).map(device => [device.id, device.name, (profile.grants || {})[device.id]])
-        : [['', (sync.remote || {}).name, profile.receive]];
-    const controls = rows.map(([id, name, options = {}]) => {
-        const escaped = escapeHtml(id);
-        return `<div class="space-y-2" data-peer="${escaped}">
-            ${name ? `<p class="font-medium">${escapeHtml(name)}</p>` : ''}
-            <label class="flex justify-between gap-3">${escapeHtml(t('profile_models'))}
-                <input type="checkbox" ${options.models ? 'checked' : ''} onchange="setModelProfile(this, 'models')"></label>
-            <label class="flex justify-between gap-3">${escapeHtml(t('profile_keys'))}
-                <input type="checkbox" ${options.credentials ? 'checked' : ''} ${options.models ? '' : 'disabled'}
-                    onchange="setModelProfile(this, 'credentials')"></label>
-        </div>`;
-    }).join('');
-    const result = { synced: 'profile_synced', credentials_not_shared: 'profile_keys_pending', https_required: 'profile_https', failed: 'profile_error' }[profile.result];
-    return `<section class="mt-4 space-y-3 text-sm">
-        <p>${escapeHtml(t('profile_info'))}</p>
-        <p class="text-amber-600">${escapeHtml(t('profile_risk'))}</p>
-        ${controls}
-        ${profile.receive?.models ? `<p>${escapeHtml(t(result || 'profile_wait'))}</p>` : ''}
+    if (sync.mode !== 'hub' || typeof profile?.enabled !== 'boolean') return '';
+    const label = key => escapeHtml(t('profile_' + key));
+    const disabled = modelProfileBusy ? 'disabled' : '';
+    const button = (operation, name, style = '') =>
+        `<button type="button" class="${ASSETS_BTN} ${style}" ${disabled}
+            onclick="setModelProfile(this, '${operation}')">${label(name)}</button>`;
+    const section = (state, title) => {
+        const rows = (profile.requests || []).filter(request => request.state === state).map(request =>
+            `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-white/10 px-3 py-2"
+                data-peer="${escapeHtml(request.device)}" data-request="${escapeHtml(request.request_id)}">
+                <span>${escapeHtml(request.name)}</span>
+                <div class="flex flex-wrap gap-2">${state === 'pending'
+                    ? button('reject', 'reject') + button('approve', 'approve', 'text-green-700 dark:text-green-400')
+                    : button('revoke', 'revoke', 'text-red-700 dark:text-red-400')}</div>
+            </div>`).join('');
+        return rows ? `<div class="space-y-2"><h5 class="font-medium">${label(title)}</h5>${rows}</div>` : '';
+    };
+    const requests = profile.enabled ? section('pending', 'pending') + section('approved', 'authorized') : '';
+    return `<section class="mt-4 border-t border-slate-200 dark:border-white/10 pt-4 space-y-3 text-sm">
+        <label class="flex items-center justify-between gap-3 font-semibold">
+            ${label('title')}
+            <input type="checkbox" role="switch" ${profile.enabled ? 'checked' : ''} ${disabled}
+                onchange="this.checked = !this.checked; setModelProfile(this, this.checked ? 'disable' : 'enable')">
+        </label>
+        <p>${label('info')}</p>
+        <p class="text-amber-600 dark:text-amber-400">${label('risk')}</p>
+        ${requests || (profile.enabled ? `<p>${label('empty')}</p>` : '')}
     </section>`;
 }
 
-async function setModelProfile(input, field) {
-    const device = input.closest('[data-peer]').dataset.peer;
-    const next = input.checked;
-    input.checked = !next;
-    const profile = assetsSync.model_profile;
-    const options = (device ? (profile.grants || {})[device] : profile.receive) || {};
-    if (field === 'credentials' && next && !window.confirm(t('profile_risk'))) return;
-    input.disabled = true;
-    try {
-        const data = await _assetsPost('/api/assets/sync', {
-            action: 'model_profile', device, models: !!options.models, credentials: !!options.credentials,
-            [field]: next,
+function setModelProfile(input, operation) {
+    if (modelProfileBusy) return;
+    const row = input.closest('[data-request]');
+    const device = row?.dataset.peer;
+    const requestId = row?.dataset.request;
+    const submit = async () => {
+        if (modelProfileBusy) return;
+        modelProfileBusy = true;
+        syncRendered = '';
+        renderSyncCard();
+        try {
+            const data = await _assetsPost('/api/assets/sync', {
+                action: 'model_profile', operation, device, request_id: requestId,
+            });
+            if (data.status === 'success') _syncApply(data);
+            else window.alert(t(data.reason === 'password_required' ? 'profile_password' : 'profile_failed'));
+        } catch {
+            window.alert(t('profile_failed'));
+        } finally {
+            modelProfileBusy = false;
+            syncRendered = '';
+            renderSyncCard();
+        }
+    };
+    if (operation === 'disable' || operation === 'revoke') {
+        const name = assetsSync?.model_profile?.requests?.find(request => request.request_id === requestId)?.name || '';
+        showConfirmDialog({
+            title: t('profile_' + operation + '_title'),
+            message: t('profile_' + operation + '_body').replace('{name}', () => name),
+            okText: t(operation === 'disable' ? 'profile_disable_submit' : 'profile_revoke'),
+            tone: 'danger',
+            onConfirm: submit,
         });
-        if (data.status !== 'success') throw new Error(data.reason);
-        _syncApply(data);
-    } catch {
-        window.alert(t('profile_failed'));
-    } finally {
-        input.disabled = false;
+    } else {
+        void submit();
     }
 }
 

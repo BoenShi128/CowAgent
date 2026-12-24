@@ -14,7 +14,7 @@ import {
 } from 'lucide-react'
 import { t, tf } from '../../i18n'
 import { apiClient } from '../../api/client'
-import type { ModelProfileOptions } from '../../assetsTypes'
+import type { ModelProfileOperation, ModelProfileRequest } from '../../assetsTypes'
 import type { AssetsSync, AssetVersion, SyncEvent } from '../../assetsTypes'
 import { askConfirm } from '../../store/confirmStore'
 import { syncOn, useAssetsStore } from '../../store/assetsStore'
@@ -312,6 +312,11 @@ const SyncCard: React.FC<{
   const [dialog, setDialog] = useState<'setup' | 'add' | null>(null)
   const [setupBusy, setSetupBusy] = useState(false)
   const [profileBusy, setProfileBusy] = useState(false)
+  const [profileIntent, setProfileIntent] = useState(false)
+  const profile = sync?.model_profile
+  const profileActive = ['preparing', 'pending', 'approved', 'clearing'].includes(profile?.state ?? '')
+  const profileProcessing = profile?.state === 'preparing' || profile?.state === 'clearing'
+  useEffect(() => setProfileIntent(false), [sync?.self?.id])
   const [, setMinute] = useState(0)
 
   useEffect(() => {
@@ -332,7 +337,7 @@ const SyncCard: React.FC<{
     }
     const ok = await askConfirm({
       titleKey: 'assets_leave',
-      msgKey: sync?.mode === 'hub' ? 'sync_leave_hub_confirm' : 'assets_leave_confirm',
+      msgKey: sync?.mode === 'hub' ? 'sync_leave_hub_confirm' : profileActive ? 'profile_leave_body' : 'assets_leave_confirm',
       okKey: 'assets_leave',
     })
     if (!ok) return
@@ -361,12 +366,35 @@ const SyncCard: React.FC<{
     if (!failure) onDevicesChanged()
   }
 
-  const setProfile = async (device: string, models: boolean, credentials: boolean, confirm: boolean) => {
+  const setProfile = async (operation: ModelProfileOperation, request?: ModelProfileRequest) => {
+    const confirmation = {
+      request: ['request', 'request_submit'],
+      cancel: ['cancel', 'cancel_submit'],
+      revoke: ['revoke', 'revoke'],
+      disable: ['disable', 'disable_submit'],
+    }[operation as 'request' | 'cancel' | 'revoke' | 'disable']
     setProfileBusy(true)
     try {
-      if (confirm && !await askConfirm({ titleKey: 'profile_confirm', msgKey: 'profile_risk', okKey: 'profile_keys' })) return
-      const response = await apiClient.assetsSync({ action: 'model_profile', device, models, credentials })
-      if (response.status !== 'success') throw new Error()
+      if (confirmation) {
+        const [key, submit] = confirmation
+        const ok = await askConfirm({
+          titleKey: `profile_${key}_title`, msgKey: `profile_${key}_body`,
+          okKey: `profile_${submit}`, vars: { name: request?.name || '' },
+          tone: operation === 'request' ? 'primary' : 'danger',
+        })
+        if (!ok || useAssetsStore.getState().sync?.self?.id !== sync?.self?.id) return
+      }
+      const response = await apiClient.assetsSync({
+        action: 'model_profile', operation, device: request?.device, request_id: request?.request_id,
+      })
+      if (response.status !== 'success') {
+        const key = { https_required: 'https', disabled: 'disabled', password_required: 'password' }[
+          response.reason as 'https_required' | 'disabled' | 'password_required'
+        ]
+        notice(t(key ? `profile_${key}` : 'profile_failed'))
+        return
+      }
+      setProfileIntent(false)
       await load()
     } catch {
       notice(t('profile_failed'))
@@ -374,6 +402,31 @@ const SyncCard: React.FC<{
       setProfileBusy(false)
     }
   }
+
+  const profileStatus = profileProcessing ? 'processing'
+    : profile?.result === 'synced' ? 'synced'
+    : profile?.result === 'https_required' ? 'https'
+    : profile?.result === 'failed' ? 'failed'
+    : profile?.result === 'disabled' ? 'disabled'
+    : profile?.state === 'approved' ? 'starting'
+    : profile?.state === 'pending' ? 'wait'
+    : profile?.state || 'off'
+  const profileRows = (state: ModelProfileRequest['state']) => (profile?.requests || [])
+    .filter(request => request.state === state)
+    .map(request => (
+      <div key={request.request_id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-subtle px-3 py-2">
+        <div className="min-w-0">
+          <div className="text-sm font-medium break-words">{request.name}</div>
+          <div className="text-xs text-content-tertiary">{t(state === 'pending' ? 'profile_scope' : 'profile_authorized')}</div>
+        </div>
+        <div className="flex gap-2">
+          {state === 'pending' ? <>
+            <Btn className={BTN_SM} disabled={profileBusy} onClick={() => void setProfile('reject', request)}>{t('profile_reject')}</Btn>
+            <Btn className={BTN_SM} disabled={profileBusy} variant="primary" onClick={() => void setProfile('approve', request)}>{t('profile_approve')}</Btn>
+          </> : <Btn className={BTN_SM} disabled={profileBusy} variant="danger" onClick={() => void setProfile('revoke', request)}>{t('profile_revoke')}</Btn>}
+        </div>
+      </div>
+    ))
 
   const model = on && sync ? buildSyncModel(sync, selfName, remote) : null
   const error = on && sync ? syncErrorText(sync) : ''
@@ -422,35 +475,40 @@ const SyncCard: React.FC<{
         </div>
       </div>
 
-      {sync?.model_profile && (
-        <section className="mt-4 space-y-3 border-t border-default pt-4">
+      {typeof profile?.enabled === 'boolean' && sync?.mode === 'hub' && (
+        <section className="mt-4 space-y-3 rounded-lg border border-default p-4">
+          <div className="flex items-center justify-between gap-3">
+            <h4 className="text-sm font-semibold">{t('profile_title')}</h4>
+            <Toggle checked={!!profile.enabled} disabled={profileBusy}
+              onChange={value => void setProfile(value ? 'enable' : 'disable')} />
+          </div>
           <p className="text-xs text-content-secondary">{t('profile_info')}</p>
           <p className="text-xs text-warning">{t('profile_risk')}</p>
-          {(sync.mode === 'hub' ? (sync.group?.devices ?? []).map(device => ({
-            id: device.id, name: device.name, options: sync.model_profile?.grants?.[device.id],
-          })) : [{ id: '', name: sync.remote?.name, options: sync.model_profile.receive }]).map(
-            ({ id, name, options }: { id: string; name?: string; options?: ModelProfileOptions }) => (
-              <div key={id} className="space-y-2">
-                {name && <p className="text-sm font-medium">{name}</p>}
-                <div className="flex justify-between gap-3 text-sm">
-                  <span>{t('profile_models')}</span>
-                  <Toggle checked={!!options?.models} disabled={profileBusy}
-                    onChange={value => void setProfile(id, value, !!options?.credentials, false)} />
-                </div>
-                <div className="flex justify-between gap-3 text-sm">
-                  <span>{t('profile_keys')}</span>
-                  <Toggle checked={!!options?.credentials} disabled={profileBusy || !options?.models}
-                    onChange={value => void setProfile(id, true, value, value)} />
-                </div>
+          {profile.enabled && (profile.requests?.length ? (
+            (['pending', 'approved'] as const).map(state => profile.requests?.some(request => request.state === state) && (
+              <div key={state} className="space-y-2">
+                <h5 className="text-xs font-semibold">{t(state === 'pending' ? 'profile_pending' : 'profile_authorized')}</h5>
+                {profileRows(state)}
               </div>
-            ),
-          )}
-          {sync.model_profile.receive?.models && <p className="text-xs text-content-secondary">{t(
-            sync.model_profile.result === 'synced' ? 'profile_synced' :
-            sync.model_profile.result === 'credentials_not_shared' ? 'profile_keys_pending' :
-            sync.model_profile.result === 'https_required' ? 'profile_https' :
-            sync.model_profile.result === 'failed' ? 'profile_error' : 'profile_wait',
-          )}</p>}
+            ))
+          ) : <p className="text-xs text-content-tertiary">{t('profile_empty')}</p>)}
+        </section>
+      )}
+
+      {profile?.state && sync?.mode === 'kernel' && !remote && (
+        <section className="mt-4 rounded-lg border border-default p-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <h4 className="text-sm font-semibold">{t('profile_child')}</h4>
+              <p className="mt-1 text-xs text-content-tertiary" role="status">
+                {sync.remote?.name} · {t(`profile_${profileStatus === 'idle' ? 'off' : profileStatus}`)}
+              </p>
+            </div>
+            <Toggle checked={profileActive || profileIntent} disabled={profileBusy || profileProcessing}
+              onChange={value => profileActive ? void setProfile('cancel') : setProfileIntent(value)} />
+            {profileIntent && !profileActive && <Btn className={BTN_SM} variant="primary" disabled={profileBusy}
+              onClick={() => void setProfile('request')}>{t('profile_request')}</Btn>}
+          </div>
         </section>
       )}
 

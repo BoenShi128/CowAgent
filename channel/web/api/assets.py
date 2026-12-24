@@ -105,8 +105,8 @@ class AssetsSyncHandler:
             elif action == "now":
                 service.sync_now()
             elif action == "model_profile":
-                service.set_model_profile(str(data.get("device") or ""),
-                                          data.get("models") is True, data.get("credentials") is True)
+                service.update_model_profile(str(data.get("operation") or ""),
+                                             str(data.get("device") or ""), str(data.get("request_id") or ""))
             else:
                 return _error("Unknown action", "invalid")
         except SyncError as e:
@@ -290,43 +290,58 @@ class AssetsGitHandler:
 
 
 class AssetsModelProfileHandler:
-    """Read a model profile using a paired, explicitly authorized sync token."""
+    """Apply for, check, or download an explicitly approved model profile."""
 
     def GET(self):
+        return self._serve("", str(web.input(request_id="").request_id))
+
+    def POST(self):
+        data = _body()
+        action = data.get("action")
+        if action not in ("request", "cancel"):
+            raise web.badrequest()
+        return self._serve(action, str(data.get("request_id") or ""))
+
+    @staticmethod
+    def _serve(action, request_id):
         import ipaddress
 
         from agent.assets import model_profile
-        from agent.assets.service import MODE_HUB
         from channel.web.core._common import _is_password_enabled
+        from config import conf
 
         web.header("Cache-Control", "no-store, private")
-        web.header("Vary", "Authorization, X-Cow-Model-Credentials")
+        web.header("Vary", "Authorization")
+        if (action or request_id) and not re.fullmatch(r"[a-f0-9]{32}", request_id):
+            raise web.badrequest()
+        response = {"protocol": model_profile.PROTOCOL, "request_id": request_id}
         env = web.ctx.env
         try:
-            proxy = ipaddress.ip_address(env.get("REMOTE_ADDR", "")).is_loopback
+            loopback = ipaddress.ip_address(env.get("REMOTE_ADDR", "")).is_loopback
         except ValueError:
-            proxy = False
+            loopback = False
         secure = (env.get("wsgi.url_scheme") == "https"
-                  or (proxy and env.get("HTTP_X_FORWARDED_PROTO") == "https"))
-        device = _sync_device() if secure and env.get("HTTP_AUTHORIZATION", "").startswith("Bearer ") else None
-        service = _service()
-        if not device or service is None or service.mode() != MODE_HUB or not _is_password_enabled():
+                  or (loopback and conf().get("model_profile_trust_loopback_proxy") is True
+                      and env.get("HTTP_X_FORWARDED_PROTO") == "https"))
+        if not env.get("HTTP_AUTHORIZATION", "").startswith("Bearer "):
             return _deny()
-        grant = (service.settings().get("model_profile_grants") or {}).get(device["id"]) or {}
-        if grant.get("models") is not True:
+        if not secure:
             web.ctx.status = "403 Forbidden"
-            return _error("Model profile sharing is disabled for this device", "not_authorized")
-        credentials = grant.get("credentials") is True and env.get("HTTP_X_COW_MODEL_CREDENTIALS") == "1"
+            return _json(dict(response, state="https_required"))
+        device = _sync_device()
+        service = _service()
+        if not device or service is None or not _is_password_enabled():
+            return _deny()
         try:
-            body = json.dumps(model_profile.snapshot(credentials), ensure_ascii=False)
+            result = service.model_profile_for_peer(device["id"], request_id, action)
+            body = _json(dict(response, **result))
             if len(body.encode("utf-8")) > model_profile.MAX_BYTES:
                 web.ctx.status = "413 Payload Too Large"
-                return _error("Model profile is too large", "too_large")
-        except (OSError, TypeError, ValueError):
+                return _error("Model profile is too large", "profile_too_large")
+            return body
+        except (OSError, ValueError, TypeError):
             web.ctx.status = "500 Internal Server Error"
-            return _error("Could not read the model profile", "error")
-        web.header("Content-Type", "application/json; charset=utf-8")
-        return body
+            return _error("Could not read model profile", "profile_failed")
 
 
 class AssetsPeersHandler:

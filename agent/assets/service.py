@@ -259,21 +259,15 @@ class AssetService:
                 return self.status()
             data = self.settings()
             self.state["syncing"] = True
+            if data.get("mode") == MODE_KERNEL:
+                self._sync_model_profile(data)
+                data = self.settings()
             joining = data.get("mode") in (MODE_KERNEL, MODE_GIT) and not data.get("joined")
             result = sync_round(self.repo, remote, joining=joining,
                                 remote_name=data.get("remote_name") or "", on_applied=self._on_applied)
             self.state.update(last_sync_at=int(time.time()), error="", reason="")
             synced = True
             self._retrying = False
-            if data.get("mode") == MODE_KERNEL:
-                from agent.assets import model_profile
-
-                profile = data.get("model_profile") or {}
-                if profile.get("models"):
-                    self.state["model_profile_result"] = model_profile.pull(
-                        data.get("url") or "", self._credential().get("password") or "",
-                        profile.get("credentials") is True,
-                    )
             if result.rebuild:
                 self._rebuild(result.rebuild)
             if joining:
@@ -407,29 +401,147 @@ class AssetService:
 
     # ------------------------------------------------------------ status
 
-    def set_model_profile(self, device_id: str, models: bool, credentials: bool) -> None:
+    def update_model_profile(self, operation: str, device_id: str, request_id: str) -> None:
+        from uuid import uuid4
+
+        from agent.assets import model_profile
         from agent.assets.sync import SyncError
         from channel.web.core._common import _is_password_enabled
 
         with self._round_lock:
             mode = self.mode()
             data = self.settings()
-            options = {"models": models, "credentials": models and credentials}
-            if mode == MODE_KERNEL and not device_id:
-                data["model_profile"] = options
-                self.state.pop("model_profile_result", None)
-            elif mode == MODE_HUB and any(d["id"] == device_id for d in hub_devices()):
-                if models and not _is_password_enabled():
-                    raise SyncError("Set a console access password before sharing models", "password_required")
-                grants = data.setdefault("model_profile_grants", {})
-                if models:
-                    grants[device_id] = options
+            if mode == MODE_HUB and operation in ("enable", "disable", "approve", "reject", "revoke"):
+                if operation == "disable":
+                    self._disable_model_sharing(data)
+                elif operation == "enable":
+                    if not _is_password_enabled():
+                        raise SyncError("Set a console access password before sharing models", "password_required")
+                    data["model_profile_enabled"] = True
                 else:
-                    grants.pop(device_id, None)
+                    entry = (data.get("model_profile_requests") or {}).get(device_id, {})
+                    expected = "approved" if operation == "revoke" else "pending"
+                    if (not data.get("model_profile_enabled") or entry.get("state") != expected
+                            or not request_id or entry.get("id") != request_id
+                            or not any(d["id"] == device_id for d in hub_devices())):
+                        raise SyncError("This request is no longer actionable", "invalid")
+                    entry["state"] = {"approve": "approved", "reject": "rejected", "revoke": "revoked"}[operation]
+            elif mode == MODE_KERNEL and operation in ("request", "cancel"):
+                current = data.get("model_profile_client") or {}
+                if operation == "request":
+                    if current.get("state") in ("preparing", "pending", "approved", "clearing"):
+                        raise SyncError("A model sync request is already active", "invalid")
+                    state, _ = model_profile.exchange(data.get("url") or "", self._credential().get("password"))
+                    if state != "available":
+                        raise SyncError("The main device is not accepting model sync requests", state)
+                    if current.get("state") == "cancelled" and not current.get("notified"):
+                        self._sync_model_profile(data)
+                        if not current.get("notified"):
+                            raise SyncError("Could not notify the main device of the previous cancellation", "failed")
+                    data["model_profile_client"] = {"id": uuid4().hex, "state": "preparing"}
+                else:
+                    if current.get("state") not in ("preparing", "pending", "approved"):
+                        raise SyncError("No active model sync", "invalid")
+                    current["state"] = "clearing"
+                    current["result"] = "cancelled"
+                self._save_settings(data)
+                self._finish_profile_clear(data)
             else:
-                raise SyncError("Select a paired sync device", "invalid")
+                raise SyncError("This action is unavailable for the selected device", "invalid")
             self._save_settings(data)
         self.kick()
+
+    @staticmethod
+    def _disable_model_sharing(data: dict) -> None:
+        data["model_profile_enabled"] = False
+        for entry in (data.get("model_profile_requests") or {}).values():
+            if entry["state"] in ("pending", "approved"):
+                entry["state"] = "revoked"
+
+    def _finish_profile_clear(self, data: dict) -> None:
+        from agent.assets import model_profile
+
+        profile = data["model_profile_client"]
+        if profile["state"] not in ("preparing", "clearing"):
+            return
+        model_profile.clear()
+        profile["state"] = "pending" if profile["state"] == "preparing" else profile["result"]
+        data.pop("model_profile", None)
+        self._save_settings(data)
+
+    def _sync_model_profile(self, data: dict) -> None:
+        from agent.assets import model_profile
+
+        profile = data.get("model_profile_client")
+        if not profile:
+            return
+        self._finish_profile_clear(data)
+        state = profile["state"]
+        if state not in ("pending", "approved", "cancelled"):
+            return
+        request_id = profile["id"]
+        if state == "cancelled" and profile.get("notified"):
+            return
+        action = {"pending": "request", "approved": "", "cancelled": "cancel"}[state]
+        outcome, snapshot = model_profile.exchange(
+            data.get("url") or "", self._credential().get("password"), action=action, request_id=request_id,
+        )
+        if state == "cancelled":
+            if outcome in ("cancelled", "revoked", "rejected", "missing", "disabled"):
+                profile["notified"] = True
+                self._save_settings(data)
+            return
+        if outcome == "approved" and state == "pending":
+            profile.update(state="approved", result="approved")
+            self._save_settings(data)
+            outcome, snapshot = model_profile.exchange(
+                data.get("url") or "", self._credential().get("password"), request_id=request_id,
+            )
+        if outcome in ("revoked", "rejected") or (outcome in ("missing", "disabled") and profile["state"] == "approved"):
+            profile.update(state="clearing", result="rejected" if outcome == "rejected" else "revoked")
+            self._save_settings(data)
+            self._finish_profile_clear(data)
+            return
+        if outcome == "approved":
+            try:
+                model_profile.apply(snapshot)
+                outcome = "synced"
+            except (OSError, TypeError, ValueError):
+                outcome = "failed"
+        if profile.get("result") != outcome:
+            profile["result"] = outcome
+            self._save_settings(data)
+
+    def model_profile_for_peer(self, device_id: str, request_id: str, action: str) -> dict:
+        """Only the authenticated sync device can create or cancel its request."""
+        from agent.assets import model_profile
+
+        with self._round_lock:
+            data = self.settings()
+            enabled = self.mode() == MODE_HUB and data.get("model_profile_enabled") is True
+            if not request_id:
+                return {"state": "available" if enabled else "disabled"}
+            requests = data.setdefault("model_profile_requests", {})
+            entry = requests.get(device_id)
+            same = entry is not None and entry["id"] == request_id
+            if action == "request" and not same and enabled:
+                if entry is not None and entry["state"] in ("pending", "approved"):
+                    return {"state": "busy"}
+                entry = requests[device_id] = {"id": request_id, "state": "pending"}
+                self._save_settings(data)
+                same = True
+            if action == "cancel" and same and entry["state"] in ("pending", "approved"):
+                entry["state"] = "cancelled"
+                self._save_settings(data)
+            if not same:
+                return {"state": "missing" if enabled else "disabled"}
+            state = entry["state"]
+            if not enabled and state in ("pending", "approved"):
+                return {"state": "revoked"}
+            result = {"state": state}
+            if state == "approved" and not action:
+                result["profile"] = model_profile.snapshot(True)
+            return result
 
     def status(self) -> dict:
         data = self.settings()
@@ -460,12 +572,21 @@ class AssetService:
                              "id": data.get("remote_id") or ""}
         if mode == MODE_HUB:
             out["group"] = self.group()
-            out["model_profile"] = {"grants": data.get("model_profile_grants") or {}}
+            devices = {device["id"]: device for device in out["group"]["devices"]}
+            out["model_profile"] = {
+                "enabled": data.get("model_profile_enabled") is True,
+                "requests": [
+                    {"device": device_id, "request_id": entry["id"], "state": entry["state"],
+                     "name": devices[device_id]["name"]}
+                    for device_id, entry in (data.get("model_profile_requests") or {}).items()
+                    if device_id in devices and entry["state"] in ("pending", "approved")
+                ],
+            }
         elif mode == MODE_KERNEL:
             out["group"] = self.state["group"]
             out["model_profile"] = {
-                "receive": data.get("model_profile") or {},
-                "result": self.state.get("model_profile_result") or "",
+                "state": (data.get("model_profile_client") or {}).get("state", "idle"),
+                "result": (data.get("model_profile_client") or {}).get("result", ""),
             }
         elif mode == MODE_GIT:
             out["authors"] = self.repo.authors()
@@ -595,8 +716,9 @@ class AssetService:
             devices.remove(device_id)
             self.activity.forget(device_id)
             data = self.settings()
-            if (data.get("model_profile_grants") or {}).pop(device_id, None) is not None:
-                self._save_settings(data)
+            (data.get("model_profile_grants") or {}).pop(device_id, None)
+            (data.get("model_profile_requests") or {}).pop(device_id, None)
+            self._save_settings(data)
         logger.info(f"[Assets] Removed {device.get('name') or device_id} from sync")
         return self.status()
 
@@ -612,8 +734,10 @@ class AssetService:
                 shutil.rmtree(self.hub_path, ignore_errors=True)
                 self.activity.clear()
                 data = self.settings()
-                if data.pop("model_profile_grants", None) is not None:
-                    self._save_settings(data)
+                self._disable_model_sharing(data)
+                data.pop("model_profile_grants", None)
+                data.pop("model_profile_requests", None)
+                self._save_settings(data)
             self.state.update(error="", reason="", last_sync_at=0)
             logger.info("[Assets] Stopped hosting sync; history stays on this device")
             return self.status()
@@ -628,9 +752,14 @@ class AssetService:
             except Exception:
                 pass
         with self._round_lock:
+            data = self.settings()
+            profile = data.get("model_profile_client") or {}
+            if profile.get("state") in ("preparing", "pending", "approved", "clearing"):
+                profile.update(state="clearing", result="cancelled")
+                self._save_settings(data)
+                self._finish_profile_clear(data)
             self._save_settings(None)
             self._save_credential(None)
-            self.state.pop("model_profile_result", None)
         self.state.update(error="", reason="", last_sync_at=0, group=None)
         logger.info("[Assets] Stopped syncing; history stays on this device")
         return self.status()

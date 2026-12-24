@@ -31,11 +31,11 @@ Enter the HTTPS address of a private repository and an access token with read an
 
 ## Model configuration and API keys
 
-In main-device mode, select the paired device on the main device's **Data sync** card and enable **Sync model configuration**. Turn on the same option on the receiving device. The main device needs a console password, and the receiving device must use an HTTPS address with a trusted certificate. If TLS terminates at a trusted reverse proxy on loopback, configure it to overwrite `X-Forwarded-Proto` with the incoming scheme.
+Turn on **Model and API key sync** on the main device. On the receiving device, switch to its local settings, enable **Sync models and keys from the main device**, and select **Request sync**. Confirm that CowAgent may clear the receiving device's current model configuration and API keys. The main device can approve or reject the request. After approval, the receiving device uses the main device's model profile.
 
-Enable **Sync model API keys** on both ends only for devices you trust. This can copy configured provider API keys to the receiving device, where they are stored as ordinary local CowAgent settings and may incur provider charges. Keys are sent over HTTPS and kept out of Git sync and version history. Sign-in credentials, OAuth sessions, and environment-only keys are excluded. Insecure provider URLs are excluded. A synced URL change cannot retarget an existing local key. Disabling key sync or removing a device prevents later transfers. Rotate provider keys if a recipient is lost or compromised.
+To stop receiving, turn off the receiving device's switch and confirm. CowAgent clears its local model configuration and keys immediately. The main device can revoke a specific approval or turn off sharing for all authorized devices. Receiving devices clear their profiles the next time they receive the revocation. Rotate keys with the provider if a device is lost or a copied key may have escaped. Sharing can incur charges.
 
-The main device publishes model selections, provider endpoints, catalog overrides and supported settings one way. Receiving devices retain local-only providers. Sync does not delete previously imported settings or revoke keys at the provider.
+The main device must have a console password and a trusted HTTPS address. For TLS termination on a trusted loopback reverse proxy, overwrite `X-Forwarded-Proto` with the actual incoming scheme and set `"model_profile_trust_loopback_proxy": true` in the main device's `config.json`. Keys stay out of Git and version history. Sync covers supported model settings and configured HTTPS provider keys. Sign-in credentials, OAuth sessions and environment-only keys are excluded.
 
 ## Syncing and conflicts
 

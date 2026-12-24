@@ -44,12 +44,20 @@ export interface SyncAuthor {
   dream_at: number;
 }
 
-export type ModelProfileOptions = { models?: boolean; credentials?: boolean }
+export type ModelProfileOperation = 'enable' | 'disable' | 'request' | 'cancel' | 'approve' | 'reject' | 'revoke'
+
+export interface ModelProfileRequest {
+  device: string
+  request_id: string
+  name: string
+  state: 'pending' | 'approved'
+}
 
 export interface AssetsSync {
   model_profile?: {
-    receive?: ModelProfileOptions
-    grants?: Record<string, ModelProfileOptions>
+    enabled?: boolean
+    requests?: ModelProfileRequest[]
+    state?: 'idle' | 'preparing' | 'pending' | 'approved' | 'clearing' | 'rejected' | 'revoked' | 'cancelled'
     result?: string
   }
   enabled: boolean;
@@ -109,7 +117,7 @@ export interface AssetCompare extends AssetDiff {
 }
 
 export type SyncAction =
-  | { action: 'model_profile'; device: string; models: boolean; credentials: boolean }
+  | { action: 'model_profile'; operation: ModelProfileOperation; device?: string; request_id?: string }
   | {action: 'host'}
   | {action: 'join'; link: string; code?: string}
   | {action: 'git'; url: string; token: string; username?: string}
