@@ -118,11 +118,17 @@ function _modelProfileHtml(sync) {
     };
     const requests = profile.enabled ? section('pending', 'pending') + section('approved', 'authorized') : '';
     return `<section class="mt-4 border-t border-slate-200 dark:border-white/10 pt-4 space-y-3 text-sm">
-        <label class="flex items-center justify-between gap-3 font-semibold">
-            ${label('title')}
-            <input type="checkbox" role="switch" ${profile.enabled ? 'checked' : ''} ${disabled}
-                onchange="this.checked = !this.checked; setModelProfile(this, this.checked ? 'disable' : 'enable')">
-        </label>
+        <div class="flex items-center justify-between gap-3">
+            <label for="model-profile-switch" class="font-semibold">${label('title')}</label>
+            <label class="relative inline-flex items-center cursor-pointer flex-shrink-0 ml-1">
+                <input id="model-profile-switch" type="checkbox" role="switch" class="sr-only peer"
+                    ${profile.enabled ? 'checked' : ''} ${disabled}
+                    onchange="this.checked = !this.checked; setModelProfile(this, this.checked ? 'disable' : 'enable')">
+                <div class="w-9 h-5 bg-slate-200 dark:bg-slate-700 peer-checked:bg-primary-400 rounded-full peer-disabled:opacity-50
+                            after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white
+                            after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-full"></div>
+            </label>
+        </div>
         <p>${label('info')}</p>
         <p class="text-amber-600 dark:text-amber-400">${label('risk')}</p>
         ${requests || (profile.enabled ? `<p>${label('empty')}</p>` : '')}
