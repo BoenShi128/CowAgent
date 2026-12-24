@@ -1,6 +1,7 @@
 """The model snapshot never moves keys implicitly or retargets local keys."""
 
 import json
+import os
 import threading
 
 import pytest
@@ -107,6 +108,90 @@ def test_transport_requires_https_and_refuses_redirects(monkeypatch):
     assert model_profile.exchange("http://example.com", "dummy") == ("https_required", None)
     assert model_profile.exchange("https://example.com", "dummy") == ("failed", None)
     assert len(calls) == 1 and calls[0]["allow_redirects"] is False
+
+
+def test_capability_selections_round_trip_and_clear(monkeypatch, tmp_path):
+    import config
+    from channel.web.core import _common
+    from models import model_catalog
+
+    for key in ("OPENAI_API_KEY", "OPENAI_API_BASE", "SKILL_IMAGE_GENERATION_MODEL",
+                "SKILL_IMAGE_GENERATION_PROVIDER", "SKILL_IMAGE_GENERATION_CUSTOM_PROVIDER"):
+        monkeypatch.setenv(key, "")
+    hub = {
+        "model": "shared-chat",
+        "open_ai_api_key": "dummy-openai-key",
+        "open_ai_api_base": "https://chat.example/v1",
+        "chat_fallback": {"enabled": True, "chain": [{"provider": "openai", "model": "backup"}]},
+        "voice_to_text": "openai", "voice_to_text_model": "asr",
+        "text_to_voice": "openai", "text_to_voice_model": "tts", "tts_voice_id": "alloy",
+        "always_reply_voice": True, "voice_reply_voice": False,
+        "embedding_provider": "openai", "embedding_model": "embed", "embedding_dimensions": 1024,
+        "tools": {
+            "vision": {"provider": "openai", "model": "shared-vision", "api_key": "dummy-vision-secret"},
+            "web_search": {"strategy": "fixed", "provider": "tavily", "disabled_providers": ["bing"]},
+        },
+        "skills": {"image-generation": {"provider": "custom:images", "model": "shared-image", "enabled": False}},
+        "custom_providers": [
+            {"id": "images", "api_base": "https://images.example/v1", "api_key": "dummy-image-key"},
+        ],
+    }
+    local = {
+        "tool": {"vision": {"model": "legacy-local", "enabled": False}},
+        "tools": {"vision": {"timeout": 12}, "bash": {"enabled": True}},
+        "skill": {"image-generation": {"provider": "old-provider"}},
+        "skills": {"image-generation": {"enabled": True, "model": "local-image"}, "other": {"enabled": False}},
+    }
+    live = hub
+    stored = hub
+    monkeypatch.setattr(config, "conf", lambda: live)
+    monkeypatch.setattr(config, "get_data_root", lambda: str(tmp_path))
+    monkeypatch.setattr(_common, "_read_config_file_for_write", lambda: stored)
+    monkeypatch.setattr(model_catalog, "get_catalog_map", dict)
+    monkeypatch.setattr(model_catalog, "get_hidden_map", dict)
+
+    def write(_, document):
+        nonlocal stored
+        stored = document
+
+    monkeypatch.setattr(_common, "_write_config_file_for_write", write)
+    exported = model_profile.snapshot(True)
+    assert exported["routing"]["tools"]["vision"] == {"provider": "openai", "model": "shared-vision"}
+    assert exported["routing"]["skills"]["image-generation"] == {"provider": "custom:images", "model": "shared-image"}
+    assert "dummy-vision-secret" not in json.dumps(exported)
+    live, stored = local, dict(local)
+
+    older_payload = {key: val for key, val in exported.items() if key != "routing"}
+    model_profile.apply(older_payload)
+    assert live["skills"]["image-generation"]["model"] == "local-image"
+
+    model_profile.apply(exported)
+    assert stored["tools"]["vision"] == {"timeout": 12, "provider": "openai", "model": "shared-vision"}
+    assert stored["tools"]["web_search"] == hub["tools"]["web_search"]
+    assert "skill" not in stored
+    assert stored["tool"]["vision"] == {"enabled": False}
+    assert stored["skills"]["image-generation"] == {
+        "enabled": True, "model": "shared-image", "provider": "custom:images",
+    }
+    assert stored["chat_fallback"] == hub["chat_fallback"]
+    assert live["embedding_dimensions"] == 1024
+    assert live["voice_to_text_model"] == "asr"
+    assert live["tts_voice_id"] == "alloy" and live["always_reply_voice"] is True
+    assert os.environ["OPENAI_API_KEY"] == "dummy-openai-key"
+    assert os.environ["OPENAI_API_BASE"] == "https://chat.example/v1"
+    assert os.environ["SKILL_IMAGE_GENERATION_MODEL"] == "shared-image"
+    assert os.environ["SKILL_IMAGE_GENERATION_PROVIDER"] == "custom:images"
+    assert json.loads(os.environ["SKILL_IMAGE_GENERATION_CUSTOM_PROVIDER"])["api_key"] == "dummy-image-key"
+
+    model_profile.apply(dict(exported, routing={}))
+    assert "SKILL_IMAGE_GENERATION_MODEL" not in os.environ
+    assert "SKILL_IMAGE_GENERATION_CUSTOM_PROVIDER" not in os.environ
+    assert stored["tools"]["vision"] == {"timeout": 12}
+    model_profile.clear()
+    assert "OPENAI_API_KEY" not in os.environ
+    assert "embedding_dimensions" not in stored
+    assert stored["tools"]["bash"] == {"enabled": True}
+    assert stored["skills"] == {"image-generation": {"enabled": True}, "other": {"enabled": False}}
 
 
 def test_transport_requires_explicit_proxy_trust(monkeypatch):

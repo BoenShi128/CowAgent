@@ -38,6 +38,7 @@ from config import (
     conf,
     get_data_root,
     sync_image_generation_custom_provider_env,
+    sync_image_generation_selection_env,
 )
 from models import model_catalog
 from models.cowagent_provider import resolve_cowagent_credentials
@@ -2444,23 +2445,7 @@ class ModelsHandler:
 
         self._write_file_config(file_cfg)
 
-        # The skill subprocess reads SKILL_IMAGE_GENERATION_{MODEL,PROVIDER}
-        # from env at startup; mirror the change so live edits apply without
-        # restart.
-        model_env = "SKILL_IMAGE_GENERATION_MODEL"
-        provider_env = "SKILL_IMAGE_GENERATION_PROVIDER"
-        if model:
-            os.environ[model_env] = model
-        else:
-            os.environ.pop(model_env, None)
-        if provider_id:
-            os.environ[provider_env] = provider_id
-        else:
-            os.environ.pop(provider_env, None)
-        sync_image_generation_custom_provider_env(
-            local_config,
-            overwrite=True,
-        )
+        sync_image_generation_selection_env(local_config)
 
         logger.info(f"[ModelsHandler] image updated: provider={provider_id!r} model={model!r}")
         return json.dumps({

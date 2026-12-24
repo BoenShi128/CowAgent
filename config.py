@@ -996,6 +996,20 @@ def _sync_skill_config_to_env(skill_section) -> int:
     return injected
 
 
+def sync_image_generation_selection_env(config_data) -> None:
+    """Refresh the subprocess settings after a model selection changes."""
+    skills = config_data.get("skills")
+    image = skills.get("image-generation") if isinstance(skills, dict) else None
+    for field in ("model", "provider"):
+        env_key = "SKILL_IMAGE_GENERATION_" + field.upper()
+        value = image.get(field) if isinstance(image, dict) else None
+        if value:
+            os.environ[env_key] = str(value)
+        else:
+            os.environ.pop(env_key, None)
+    sync_image_generation_custom_provider_env(config_data, overwrite=True)
+
+
 def sync_image_generation_custom_provider_env(
     config_data,
     overwrite=False,
